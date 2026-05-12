@@ -137,6 +137,17 @@ int main(void) {
     close(fd);
 
     fd = connect_local(port);
+    const char *close_wins =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, close\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    write_all(fd, close_wins);
+    n = read_response(fd, buf, sizeof(buf));
+    assert(n > 0);
+    assert(count_substr(buf, "HTTP/1.1 200 OK") == 1);
+    assert(count_substr(buf, "hello") == 1);
+    close(fd);
+
+    fd = connect_local(port);
     const char *range = "GET /file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-7\r\nConnection: close\r\n\r\n";
     write_all(fd, range);
     n = read_response(fd, buf, sizeof(buf));

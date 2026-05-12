@@ -32,9 +32,26 @@ static void test_form_parse(void) {
     http1_conn_free_buffers(&c);
 }
 
+static void test_cookie_lookup_stable(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    c.req.headers[0].name = "Cookie";
+    c.req.headers[0].name_len = strlen(c.req.headers[0].name);
+    c.req.headers[0].value = "session=abc123; theme=dark";
+    c.req.headers[0].value_len = strlen(c.req.headers[0].value);
+    c.req.header_count = 1;
+    const char *session = req_cookie(&c.req, "session");
+    const char *theme = req_cookie(&c.req, "theme");
+    assert(strcmp(session, "abc123") == 0);
+    assert(strcmp(theme, "dark") == 0);
+    assert(strcmp(session, "abc123") == 0);
+    http1_conn_free_buffers(&c);
+}
+
 int main(void) {
     test_header_crlf_rejected();
     test_form_parse();
+    test_cookie_lookup_stable();
     puts("test_response: ok");
     return 0;
 }

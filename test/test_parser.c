@@ -75,6 +75,70 @@ static void test_smuggling_rejected(void) {
     http1_conn_free_buffers(&c);
 }
 
+static void test_conflicting_content_length_rejected(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    const char *raw =
+        "POST / HTTP/1.1\r\n"
+        "Content-Length: 3\r\n"
+        "Content-Length: 4\r\n"
+        "\r\n"
+        "abcd";
+    assert(http1_feed(&c, raw, strlen(raw)) == PARSE_ERROR);
+    http1_conn_free_buffers(&c);
+}
+
+static void test_same_content_length_allowed(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    const char *raw =
+        "POST / HTTP/1.1\r\n"
+        "Content-Length: 3\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n"
+        "abc";
+    assert(http1_feed(&c, raw, strlen(raw)) == PARSE_COMPLETE);
+    assert(c.req.body_len == 3);
+    assert(memcmp(c.req.body, "abc", 3) == 0);
+    http1_conn_free_buffers(&c);
+}
+
+static void test_unsupported_transfer_encoding_rejected(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    const char *raw =
+        "POST / HTTP/1.1\r\n"
+        "Transfer-Encoding: gzip\r\n"
+        "\r\n";
+    assert(http1_feed(&c, raw, strlen(raw)) == PARSE_ERROR);
+    http1_conn_free_buffers(&c);
+}
+
+static void test_absolute_url_without_path(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    const char *raw = "GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    assert(http1_feed(&c, raw, strlen(raw)) == PARSE_COMPLETE);
+    assert(strcmp(c.req.path, "/") == 0);
+    assert(strcmp(c.req.version, "HTTP/1.1") == 0);
+    http1_conn_free_buffers(&c);
+}
+
+static void test_path_plus_is_literal(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    const char *raw = "GET /docs/C++?name=Ada+Lovelace&lang=C%2B%2B HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert(http1_feed(&c, raw, strlen(raw)) == PARSE_COMPLETE);
+    assert(strcmp(c.req.path, "/docs/C++") == 0);
+    const char *name = req_query(&c.req, "name");
+    const char *lang = req_query(&c.req, "lang");
+    assert(strcmp(name, "Ada Lovelace") == 0);
+    assert(strcmp(lang, "C++") == 0);
+    assert(strcmp(name, "Ada Lovelace") == 0);
+    assert(strcmp(c.req.query, "name=Ada+Lovelace&lang=C%2B%2B") == 0);
+    http1_conn_free_buffers(&c);
+}
+
 int main(void) {
     test_basic_get();
     test_fragmented_request();
@@ -82,6 +146,11 @@ int main(void) {
     test_chunked_body();
     test_malformed();
     test_smuggling_rejected();
+    test_conflicting_content_length_rejected();
+    test_same_content_length_allowed();
+    test_unsupported_transfer_encoding_rejected();
+    test_absolute_url_without_path();
+    test_path_plus_is_literal();
     puts("test_parser: ok");
     return 0;
 }

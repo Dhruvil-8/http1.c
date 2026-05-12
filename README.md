@@ -134,6 +134,15 @@ docs/              architecture and hardening notes
 
 Plain HTTP is dependency-free. TLS is optional and requires OpenSSL. Response compression is intentionally not enabled by default because it would add a mandatory dependency and API policy surface; add it at the application layer or behind an optional build flag if needed.
 
+## Configuration Macros
+
+Define these before including `http1.h` or pass them through compiler flags:
+
+- `HTTP1_MAX_BODY_SIZE`
+- `HTTP1_MAX_CONNECTIONS`
+- `HTTP1_KEEP_ALIVE_TIMEOUT_SEC`
+- `HTTP1_WRITE_TIMEOUT_MS`
+
 ## Notes
 
 This project targets Linux. Parser and router tests are ordinary C unit tests; integration tests use real loopback sockets and `pthread`.

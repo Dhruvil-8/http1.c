@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
@@ -123,7 +124,7 @@ static int hex_val(char c) {
     return -1;
 }
 
-static void url_decode_inplace(char *s) {
+static void url_decode_inplace_ex(char *s, int plus_as_space) {
     char *r = s;
     char *w = s;
     while (*r) {
@@ -132,7 +133,7 @@ static void url_decode_inplace(char *s) {
             int lo = hex_val(r[2]);
             *w++ = (char)((hi << 4) | lo);
             r += 3;
-        } else if (*r == '+') {
+        } else if (*r == '+' && plus_as_space) {
             *w++ = ' ';
             r++;
         } else {
@@ -140,6 +141,29 @@ static void url_decode_inplace(char *s) {
         }
     }
     *w = '\0';
+}
+
+static void url_decode_inplace(char *s) {
+    url_decode_inplace_ex(s, 1);
+}
+
+static void url_decode_copy(char *dst, size_t dst_len, const char *src, size_t src_len, int plus_as_space) {
+    size_t w = 0;
+    if (dst_len == 0) return;
+    for (size_t r = 0; r < src_len && w + 1 < dst_len; r++) {
+        if (src[r] == '%' && r + 2 < src_len &&
+            isxdigit((unsigned char)src[r + 1]) && isxdigit((unsigned char)src[r + 2])) {
+            int hi = hex_val(src[r + 1]);
+            int lo = hex_val(src[r + 2]);
+            dst[w++] = (char)((hi << 4) | lo);
+            r += 2;
+        } else if (src[r] == '+' && plus_as_space) {
+            dst[w++] = ' ';
+        } else {
+            dst[w++] = src[r];
+        }
+    }
+    dst[w] = '\0';
 }
 
 static char *find_lf(char *buf, size_t len) {
@@ -206,8 +230,16 @@ void http1_request_clear_params(Request *req) {
 
 void http1_conn_free_buffers(Conn *c) {
     free(c->body_buf);
+    free(c->query_buf);
+    free(c->cookie_buf);
     c->body_buf = NULL;
+    c->query_buf = NULL;
+    c->cookie_buf = NULL;
     c->body_capacity = 0;
+    c->query_count = 0;
+    c->query_parsed = 0;
+    c->cookie_count = 0;
+    c->cookies_parsed = 0;
 }
 
 void http1_conn_init_bare(Conn *c) {
@@ -225,10 +257,18 @@ static void conn_reset_request(Conn *c) {
     request_clear_params(&c->req);
     response_clear(&c->res);
     free(c->body_buf);
+    free(c->query_buf);
+    free(c->cookie_buf);
     c->body_buf = NULL;
+    c->query_buf = NULL;
+    c->cookie_buf = NULL;
     c->body_capacity = 0;
     c->body_received = 0;
     c->body_expected = 0;
+    c->query_count = 0;
+    c->query_parsed = 0;
+    c->cookie_count = 0;
+    c->cookies_parsed = 0;
     c->chunk_in_size = 1;
     c->chunk_remaining = 0;
     c->parse_state = PARSE_REQUEST_LINE;
@@ -299,7 +339,12 @@ static int parse_request_line(Conn *c, char *line, size_t len) {
     if (strncmp(target, "http://", 7) == 0 || strncmp(target, "https://", 8) == 0) {
         char *after_scheme = strstr(target, "://") + 3;
         char *slash = strchr(after_scheme, '/');
-        target = slash ? slash : (char *)"/";
+        if (slash) {
+            target = slash;
+        } else {
+            target[0] = '/';
+            target[1] = '\0';
+        }
     }
 
     if (strlen(target) > HTTP1_MAX_URL_LEN) return -1;
@@ -310,7 +355,7 @@ static int parse_request_line(Conn *c, char *line, size_t len) {
     }
     c->req.path = target;
     if (c->req.path[0] == '\0') c->req.path = (char *)"/";
-    url_decode_inplace(c->req.path);
+    url_decode_inplace_ex(c->req.path, 0);
     return 0;
 }
 
@@ -340,6 +385,22 @@ const char *req_header(Request *req, const char *name) {
         if (streq_case_len(req->headers[i].name, req->headers[i].name_len, name)) return req->headers[i].value;
     }
     return NULL;
+}
+
+static int content_length_is_unambiguous(Request *req) {
+    const char *first = NULL;
+    size_t first_len = 0;
+    for (int i = 0; i < req->header_count; i++) {
+        Header *h = &req->headers[i];
+        if (!streq_case_len(h->name, h->name_len, "content-length")) continue;
+        if (!first) {
+            first = h->value;
+            first_len = h->value_len;
+            continue;
+        }
+        if (h->value_len != first_len || strncmp(h->value, first, first_len) != 0) return 0;
+    }
+    return 1;
 }
 
 static ParseState parse_chunked(Conn *c) {
@@ -421,12 +482,15 @@ ParseState http1_feed(Conn *c, const char *buf, size_t len) {
             const char *cl = req_header(&c->req, "content-length");
             const char *te = req_header(&c->req, "transfer-encoding");
             if (cl && te) return c->parse_state = PARSE_ERROR;
+            if (cl && !content_length_is_unambiguous(&c->req)) return c->parse_state = PARSE_ERROR;
             const char *expect = req_header(&c->req, "expect");
             if (expect && str_eq_case(expect, "100-continue")) {
                 send_100_continue(c);
             }
             if (te && str_contains_token_ci(te, "chunked")) {
                 c->parse_state = PARSE_BODY_CHUNKED;
+            } else if (te) {
+                return c->parse_state = PARSE_ERROR;
             } else if (cl) {
                 errno = 0;
                 char *endp = NULL;
@@ -524,6 +588,28 @@ static ssize_t conn_write(Conn *c, const char *buf, size_t len) {
 #endif
 }
 
+static int wait_for_writable(Conn *c) {
+#ifdef __linux__
+    struct pollfd pfd;
+    pfd.fd = c->fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    while (1) {
+        int rc = poll(&pfd, 1, HTTP1_WRITE_TIMEOUT_MS);
+        if (rc > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+            return (pfd.revents & POLLOUT) ? 0 : -1;
+        }
+        if (rc == 0) return -1;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+#else
+    (void)c;
+    return -1;
+#endif
+}
+
 static int write_all_conn(Conn *c, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -532,7 +618,11 @@ static int write_all_conn(Conn *c, const char *buf, size_t len) {
             sent += (size_t)n;
             continue;
         }
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (wait_for_writable(c) < 0) return -1;
+            continue;
+        }
         return -1;
     }
     return 0;
@@ -748,7 +838,10 @@ void res_file(Response *res, const char *filepath) {
         while (length > 0) {
             ssize_t n = sendfile(c->fd, fd, &off, (size_t)MIN((off_t)(1 << 20), length));
             if (n > 0) length -= n;
-            else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (wait_for_writable(c) < 0) break;
+            }
             else break;
         }
     }
@@ -883,49 +976,100 @@ const char *req_param(Request *req, const char *name) {
     return NULL;
 }
 
-static const char *kv_lookup(char *s, const char *key, char sep) {
-    if (!s || !key) return NULL;
-    size_t klen = strlen(key);
-    char *p = s;
+static const char *kv_lookup_decoded(const char *s, const char *key, char sep, int plus_as_space,
+                                     char *out, size_t out_len) {
+    if (!s || !key || !out || out_len == 0) return NULL;
+    size_t key_len = strlen(key);
+    const char *p = s;
     while (*p) {
         while (*p == sep || *p == ' ' || *p == '\t') p++;
-        char *name = p;
+        const char *name = p;
         while (*p && *p != '=' && *p != sep) p++;
         if (*p != '=') {
             while (*p && *p != sep) p++;
             continue;
         }
-        char *eq = p++;
-        char *val = p;
+        const char *eq = p++;
+        const char *value = p;
         while (*p && *p != sep) p++;
-        char saved = *p;
-        *eq = '\0';
-        *p = '\0';
-        if (strlen(name) == klen && strcmp(name, key) == 0) {
-            url_decode_inplace(val);
-            return val;
+        if ((size_t)(eq - name) == key_len && strncmp(name, key, key_len) == 0) {
+            url_decode_copy(out, out_len, value, (size_t)(p - value), plus_as_space);
+            return out;
         }
-        *eq = '=';
-        *p = saved;
-        if (saved) p++;
+        if (*p == sep) p++;
+    }
+    return NULL;
+}
+
+static void parse_pairs_inplace(char *buf, char sep, int plus_as_space, HttpPair *pairs, int *count) {
+    char *p = buf;
+    *count = 0;
+    while (p && *p && *count < HTTP1_MAX_FORM_FIELDS) {
+        while (*p == sep || *p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+
+        char *name = p;
+        while (*p && *p != '=' && *p != sep) p++;
+        if (*p != '=') {
+            if (*p == sep) *p++ = '\0';
+            continue;
+        }
+        *p++ = '\0';
+
+        char *value = p;
+        while (*p && *p != sep) p++;
+        if (*p == sep) *p++ = '\0';
+
+        char *name_end = name + strlen(name);
+        while (name_end > name && (name_end[-1] == ' ' || name_end[-1] == '\t')) *--name_end = '\0';
+        while (*value == ' ' || *value == '\t') value++;
+
+        url_decode_inplace_ex(name, plus_as_space);
+        url_decode_inplace_ex(value, plus_as_space);
+        pairs[*count].name = name;
+        pairs[*count].value = value;
+        (*count)++;
+    }
+}
+
+static const char *pair_lookup(HttpPair *pairs, int count, const char *key) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(pairs[i].name, key) == 0) return pairs[i].value;
     }
     return NULL;
 }
 
 const char *req_query(Request *req, const char *key) {
-    return kv_lookup(req->query, key, '&');
+    Conn *c = (Conn *)req->_conn;
+    if (!c) {
+        static __thread char out[1024];
+        return kv_lookup_decoded(req->query, key, '&', 1, out, sizeof(out));
+    }
+    if (!c->query_parsed) {
+        c->query_parsed = 1;
+        free(c->query_buf);
+        c->query_buf = req->query ? xstrdup(req->query) : NULL;
+        c->query_count = 0;
+        if (c->query_buf) parse_pairs_inplace(c->query_buf, '&', 1, c->query_params, &c->query_count);
+    }
+    return pair_lookup(c->query_params, c->query_count, key);
 }
 
 const char *req_cookie(Request *req, const char *name) {
+    Conn *c = (Conn *)req->_conn;
     const char *cookie = req_header(req, "cookie");
-    if (!cookie) return NULL;
-    char *copy = xstrdup(cookie);
-    if (!copy) return NULL;
-    const char *value = kv_lookup(copy, name, ';');
-    static __thread char out[1024];
-    if (value) snprintf(out, sizeof(out), "%s", value);
-    free(copy);
-    return value ? out : NULL;
+    if (!c) {
+        static __thread char out[1024];
+        return kv_lookup_decoded(cookie, name, ';', 0, out, sizeof(out));
+    }
+    if (!c->cookies_parsed) {
+        c->cookies_parsed = 1;
+        free(c->cookie_buf);
+        c->cookie_buf = cookie ? xstrdup(cookie) : NULL;
+        c->cookie_count = 0;
+        if (c->cookie_buf) parse_pairs_inplace(c->cookie_buf, ';', 0, c->cookies, &c->cookie_count);
+    }
+    return pair_lookup(c->cookies, c->cookie_count, name);
 }
 
 int req_parse_form(Request *req) {
@@ -970,8 +1114,8 @@ static void default_405(Request *req, Response *res) {
 static void dispatch_request(HttpServer *s, Conn *c) {
     const char *conn = req_header(&c->req, "connection");
     c->keep_alive = strcmp(c->req.version, "HTTP/1.1") == 0;
-    if (conn && str_contains_token_ci(conn, "close")) c->keep_alive = 0;
     if (conn && str_contains_token_ci(conn, "keep-alive")) c->keep_alive = 1;
+    if (conn && str_contains_token_ci(conn, "close")) c->keep_alive = 0;
 
     for (int i = 0; i < s->middleware_count; i++) {
         if (s->middlewares[i](&c->req, &c->res)) return;

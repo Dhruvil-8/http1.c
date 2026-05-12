@@ -39,6 +39,16 @@ typedef struct Conn {
     size_t body_received;
     size_t body_expected;
 
+    char *query_buf;
+    HttpPair query_params[HTTP1_MAX_FORM_FIELDS];
+    int query_count;
+    int query_parsed;
+
+    char *cookie_buf;
+    HttpPair cookies[HTTP1_MAX_FORM_FIELDS];
+    int cookie_count;
+    int cookies_parsed;
+
     int chunk_in_size;
     size_t chunk_remaining;
 
