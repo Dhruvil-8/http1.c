@@ -3,7 +3,7 @@ CFLAGS  ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 LDFLAGS ?= -lpthread
 TLS_FLAGS = -DHTTP1_TLS -lssl -lcrypto
 
-.PHONY: all clean test test-tls sanitize bench tls
+.PHONY: all clean test test-tls sanitize valgrind bench tls
 
 all: examples/hello examples/json_api examples/file_server
 
@@ -30,6 +30,9 @@ test-tls:
 sanitize:
 	sh test/run_sanitize.sh
 
+valgrind:
+	sh test/run_valgrind.sh
+
 bench:
 	sh bench/bench.sh
 
@@ -39,4 +42,5 @@ debug: examples/hello.c http1.c http1.h http1_internal.h
 clean:
 	rm -f examples/hello examples/json_api examples/file_server examples/tls_example \
 	      debug_hello test_parser test_router test_response test_integration \
-	      test_parser_asan test_router_asan test_response_asan test_integration_asan
+	      test_parser_asan test_router_asan test_response_asan test_integration_asan \
+	      test_parser_vg test_router_vg test_response_vg test_integration_vg

@@ -3,6 +3,7 @@
 
 #include "http1.h"
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -56,6 +57,7 @@ typedef struct Conn {
     int keep_alive;
     int close_after_write;
     int response_started;
+    int tls_handshake_done;
 
     void *tls;
     struct Conn *next_free;
@@ -86,7 +88,7 @@ struct HttpServer {
     void *ssl_ctx;
     Conn conn_pool[HTTP1_MAX_CONNECTIONS];
     Conn *free_list;
-    int running;
+    volatile sig_atomic_t running;
 };
 
 void http1_conn_init_bare(Conn *c);

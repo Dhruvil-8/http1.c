@@ -8,12 +8,10 @@ static HttpServer *server;
 static const char *root = ".";
 
 static void static_file(Request *req, Response *res) {
-    char path[1024];
     const char *suffix = req->path;
     if (strncmp(suffix, "/static/", 8) == 0) suffix += 8;
     if (*suffix == '\0') suffix = "index.html";
-    snprintf(path, sizeof(path), "%s/%s", root, suffix);
-    res_file(res, path);
+    res_file_from(res, root, suffix);
 }
 
 static void on_signal(int sig) {

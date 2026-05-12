@@ -48,10 +48,36 @@ static void test_cookie_lookup_stable(void) {
     http1_conn_free_buffers(&c);
 }
 
+static void test_multiple_set_cookie_headers(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    res_set_cookie(&c.res, "session", "abc", -1, "/", 1, 0);
+    res_set_cookie(&c.res, "theme", "dark", -1, "/", 0, 0);
+    assert(c.res.header_count == 2);
+    assert(strcmp(c.res.headers[0].name, "Set-Cookie") == 0);
+    assert(strcmp(c.res.headers[1].name, "Set-Cookie") == 0);
+    assert(strstr(c.res.headers[0].value, "session=abc"));
+    assert(strstr(c.res.headers[1].value, "theme=dark"));
+    http1_response_clear(&c.res);
+    http1_conn_free_buffers(&c);
+}
+
+static void test_res_printf_does_not_leave_dangling_body(void) {
+    Conn c;
+    http1_conn_init_bare(&c);
+    res_printf(&c.res, 200, "text/plain", "hello %s", "world");
+    assert(c.res.body == NULL);
+    assert(c.res.body_len == 0);
+    http1_response_clear(&c.res);
+    http1_conn_free_buffers(&c);
+}
+
 int main(void) {
     test_header_crlf_rejected();
     test_form_parse();
     test_cookie_lookup_stable();
+    test_multiple_set_cookie_headers();
+    test_res_printf_does_not_leave_dangling_body();
     puts("test_response: ok");
     return 0;
 }

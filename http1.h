@@ -131,6 +131,7 @@ void res_json(Response *res, int status, const char *json);
 void res_html(Response *res, int status, const char *html);
 void res_printf(Response *res, int status, const char *ct, const char *fmt, ...);
 void res_file(Response *res, const char *filepath);
+void res_file_from(Response *res, const char *root, const char *url_path);
 void res_redirect(Response *res, int status, const char *location);
 void res_no_content(Response *res);
 void res_set_header(Response *res, const char *name, const char *value);

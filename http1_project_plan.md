@@ -1953,91 +1953,91 @@ signal(SIGPIPE, SIG_IGN);
 Work through these in order. Do not proceed to the next until the current one is solid.
 
 ### Milestone 1 — TCP + Hardcoded Response
-- [ ] Socket creation, bind, listen
-- [ ] `SO_REUSEADDR` + `SO_REUSEPORT`
+- [x] Socket creation, bind, listen
+- [x] `SO_REUSEADDR` + `SO_REUSEPORT`
 - [ ] Single blocking accept loop
 - [ ] Send hardcoded HTTP response
-- [ ] `curl http://localhost:8080/` returns `hello`
+- [x] `curl http://localhost:8080/` returns `hello`
 
 ### Milestone 2 — Parser (Blocking, Single Connection)
-- [ ] Request line parsing (method, path, query, version)
-- [ ] Header parsing (all headers, case-insensitive lookup)
-- [ ] Content-Length body
-- [ ] Chunked body
-- [ ] Fragmented delivery tests pass
-- [ ] `curl -d '{"x":1}' http://localhost:8080/` shows body received
+- [x] Request line parsing (method, path, query, version)
+- [x] Header parsing (all headers, case-insensitive lookup)
+- [x] Content-Length body
+- [x] Chunked body
+- [x] Fragmented delivery tests pass
+- [x] `curl -d '{"x":1}' http://localhost:8080/` shows body received
 
 ### Milestone 3 — epoll + Multi-Connection
-- [ ] epoll setup, edge-triggered
-- [ ] Connection pool (pre-allocated)
-- [ ] Non-blocking accept loop
-- [ ] on_readable with EAGAIN loop
-- [ ] 100 concurrent connections work
-- [ ] No fd leaks under connection churn
+- [x] epoll setup, edge-triggered
+- [x] Connection pool (pre-allocated)
+- [x] Non-blocking accept loop
+- [x] on_readable with EAGAIN loop
+- [x] 100 concurrent connections work
+- [x] No fd leaks under connection churn
 
 ### Milestone 4 — Router
-- [ ] Static routes
-- [ ] `:param` dynamic routes
-- [ ] Wildcard `*` routes
-- [ ] 404 on no match
-- [ ] 405 on method mismatch
-- [ ] Middleware chain
+- [x] Static routes
+- [x] `:param` dynamic routes
+- [x] Wildcard `*` routes
+- [x] 404 on no match
+- [x] 405 on method mismatch
+- [x] Middleware chain
 
 ### Milestone 5 — Response Helpers
-- [ ] `res_json`, `res_html`, `res_send`, `res_printf`
-- [ ] `res_set_header` with CRLF injection prevention
-- [ ] `res_redirect`
-- [ ] `res_set_cookie`
-- [ ] `res_no_content`
-- [ ] Date header in all responses
-- [ ] HEAD method (headers only, no body)
+- [x] `res_json`, `res_html`, `res_send`, `res_printf`
+- [x] `res_set_header` with CRLF injection prevention
+- [x] `res_redirect`
+- [x] `res_set_cookie`
+- [x] `res_no_content`
+- [x] Date header in all responses
+- [x] HEAD method (headers only, no body)
 
 ### Milestone 6 — Keep-Alive
-- [ ] HTTP/1.1 defaults to keep-alive
-- [ ] HTTP/1.0 defaults to close
-- [ ] `Connection: close` header honored
-- [ ] `conn_reset()` clears state cleanly
-- [ ] Timeout closes idle connections
-- [ ] 10 sequential requests on one connection work
+- [x] HTTP/1.1 defaults to keep-alive
+- [x] HTTP/1.0 defaults to close
+- [x] `Connection: close` header honored
+- [x] `conn_reset()` clears state cleanly
+- [x] Timeout closes idle connections
+- [x] 10 sequential requests on one connection work
 
 ### Milestone 7 — Chunked Responses + SSE
-- [ ] `res_chunk_start/write/end`
-- [ ] SSE helpers
+- [x] `res_chunk_start/write/end`
+- [x] SSE helpers
 - [ ] Browser can consume SSE stream
 
 ### Milestone 8 — File Serving
-- [ ] `res_file()` serves static files
-- [ ] MIME type detection
-- [ ] ETag + 304 Not Modified
-- [ ] Range requests + 206 Partial Content
-- [ ] Path traversal rejected
-- [ ] `sendfile()` used for zero-copy
+- [x] `res_file()` serves static files
+- [x] MIME type detection
+- [x] ETag + 304 Not Modified
+- [x] Range requests + 206 Partial Content
+- [x] Path traversal rejected
+- [x] `sendfile()` used for zero-copy
 
 ### Milestone 9 — TLS
-- [ ] OpenSSL setup with modern cipher suites
-- [ ] TLS 1.2 minimum enforced
-- [ ] Certificate + key loading
-- [ ] Non-blocking SSL handshake
-- [ ] `conn_read/conn_write` wrappers
-- [ ] `curl https://localhost:8443/` works
+- [x] OpenSSL setup with modern cipher suites
+- [x] TLS 1.2 minimum enforced
+- [x] Certificate + key loading
+- [x] Non-blocking SSL handshake
+- [x] `conn_read/conn_write` wrappers
+- [x] `curl https://localhost:8443/` works
 
 ### Milestone 10 — Tests + Hardening
-- [ ] All parser unit tests pass
-- [ ] All router tests pass
-- [ ] Integration tests pass (real sockets)
-- [ ] AddressSanitizer: zero errors under load
-- [ ] UBSanitizer: zero errors
-- [ ] Valgrind: zero leaks
-- [ ] SIGPIPE handled
+- [x] All parser unit tests pass
+- [x] All router tests pass
+- [x] Integration tests pass (real sockets)
+- [x] AddressSanitizer: zero errors under load
+- [x] UBSanitizer: zero errors
+- [x] Valgrind: zero leaks
+- [x] SIGPIPE handled
 - [ ] All edge cases from section 21 tested
 - [ ] wrk benchmark: > 50k req/s on GET /
 
 ### Milestone 11 — Examples + README
-- [ ] `hello.c` compiles and runs in one command
-- [ ] `json_api.c` shows real REST API pattern
-- [ ] `file_server.c` serves a directory
-- [ ] `tls_example.c` shows HTTPS
-- [ ] README has quickstart, API reference, build instructions
+- [x] `hello.c` compiles and runs in one command
+- [x] `json_api.c` shows real REST API pattern
+- [x] `file_server.c` serves a directory
+- [x] `tls_example.c` shows HTTPS
+- [x] README has quickstart, API reference, build instructions
 
 ---
 

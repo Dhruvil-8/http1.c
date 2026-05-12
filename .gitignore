@@ -7,6 +7,10 @@ test_parser_asan
 test_router_asan
 test_response_asan
 test_integration_asan
+test_parser_vg
+test_router_vg
+test_response_vg
+test_integration_vg
 debug_hello
 examples/hello
 examples/json_api

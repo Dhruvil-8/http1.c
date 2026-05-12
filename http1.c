@@ -124,14 +124,16 @@ static int hex_val(char c) {
     return -1;
 }
 
-static void url_decode_inplace_ex(char *s, int plus_as_space) {
+static int url_decode_inplace_ex(char *s, int plus_as_space, int reject_nul) {
     char *r = s;
     char *w = s;
     while (*r) {
         if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
             int hi = hex_val(r[1]);
             int lo = hex_val(r[2]);
-            *w++ = (char)((hi << 4) | lo);
+            char decoded = (char)((hi << 4) | lo);
+            if (decoded == '\0' && reject_nul) return -1;
+            *w++ = decoded;
             r += 3;
         } else if (*r == '+' && plus_as_space) {
             *w++ = ' ';
@@ -141,10 +143,11 @@ static void url_decode_inplace_ex(char *s, int plus_as_space) {
         }
     }
     *w = '\0';
+    return 0;
 }
 
 static void url_decode_inplace(char *s) {
-    url_decode_inplace_ex(s, 1);
+    (void)url_decode_inplace_ex(s, 1, 0);
 }
 
 static void url_decode_copy(char *dst, size_t dst_len, const char *src, size_t src_len, int plus_as_space) {
@@ -155,7 +158,9 @@ static void url_decode_copy(char *dst, size_t dst_len, const char *src, size_t s
             isxdigit((unsigned char)src[r + 1]) && isxdigit((unsigned char)src[r + 2])) {
             int hi = hex_val(src[r + 1]);
             int lo = hex_val(src[r + 2]);
-            dst[w++] = (char)((hi << 4) | lo);
+            char decoded = (char)((hi << 4) | lo);
+            if (decoded == '\0') break;
+            dst[w++] = decoded;
             r += 2;
         } else if (src[r] == '+' && plus_as_space) {
             dst[w++] = ' ';
@@ -355,7 +360,7 @@ static int parse_request_line(Conn *c, char *line, size_t len) {
     }
     c->req.path = target;
     if (c->req.path[0] == '\0') c->req.path = (char *)"/";
-    url_decode_inplace_ex(c->req.path, 0);
+    if (url_decode_inplace_ex(c->req.path, 0, 1) < 0) return -1;
     return 0;
 }
 
@@ -544,14 +549,16 @@ static void format_http_date(char *buf, size_t len, time_t t) {
 void res_set_header(Response *res, const char *name, const char *value) {
     if (!res || !name || !value) return;
     if (has_crlf(name, strlen(name)) || has_crlf(value, strlen(value))) return;
-    for (int i = 0; i < res->header_count; i++) {
-        if (str_eq_case(res->headers[i].name, name)) {
-            char *v = xstrdup(value);
-            if (!v) return;
-            free(res->headers[i].value);
-            res->headers[i].value = v;
-            res->headers[i].value_len = strlen(v);
-            return;
+    if (!str_eq_case(name, "Set-Cookie")) {
+        for (int i = 0; i < res->header_count; i++) {
+            if (str_eq_case(res->headers[i].name, name)) {
+                char *v = xstrdup(value);
+                if (!v) return;
+                free(res->headers[i].value);
+                res->headers[i].value = v;
+                res->headers[i].value_len = strlen(v);
+                return;
+            }
         }
     }
     if (res->header_count >= HTTP1_MAX_HEADERS) return;
@@ -704,6 +711,8 @@ void res_printf(Response *res, int status, const char *ct, const char *fmt, ...)
     vsnprintf(buf, (size_t)n + 1, fmt, ap);
     va_end(ap);
     res_send(res, status, ct, buf, (size_t)n);
+    res->body = NULL;
+    res->body_len = 0;
     free(buf);
 }
 
@@ -746,7 +755,7 @@ static const char *mime_type(const char *path) {
 void res_file(Response *res, const char *filepath) {
 #ifdef __linux__
     Conn *c = (Conn *)res->_conn;
-    if (!c || !filepath || strstr(filepath, "..")) {
+    if (!c || !filepath) {
         res_send(res, 403, "text/plain; charset=utf-8", "Forbidden", 9);
         return;
     }
@@ -849,6 +858,58 @@ void res_file(Response *res, const char *filepath) {
 #else
     (void)filepath;
     res_send(res, 500, "text/plain; charset=utf-8", "res_file requires Linux/POSIX", 27);
+#endif
+}
+
+void res_file_from(Response *res, const char *root, const char *url_path) {
+#ifdef __linux__
+    if (!root || !url_path) {
+        res_send(res, 403, "text/plain; charset=utf-8", "Forbidden", 9);
+        return;
+    }
+
+    char *root_real = realpath(root, NULL);
+    if (!root_real) {
+        res_send(res, 404, "text/plain; charset=utf-8", "Not Found", 9);
+        return;
+    }
+
+    while (*url_path == '/') url_path++;
+    size_t root_len = strlen(root);
+    size_t path_len = strlen(url_path);
+    char *joined = (char *)malloc(root_len + path_len + 2);
+    if (!joined) {
+        free(root_real);
+        res_send(res, 500, "text/plain; charset=utf-8", "Internal Server Error", 21);
+        return;
+    }
+    snprintf(joined, root_len + path_len + 2, "%s/%s", root, url_path);
+
+    char *file_real = realpath(joined, NULL);
+    free(joined);
+    if (!file_real) {
+        free(root_real);
+        res_send(res, 404, "text/plain; charset=utf-8", "Not Found", 9);
+        return;
+    }
+
+    size_t root_real_len = strlen(root_real);
+    int inside = strncmp(file_real, root_real, root_real_len) == 0 &&
+                 (file_real[root_real_len] == '\0' || file_real[root_real_len] == '/');
+    if (!inside) {
+        free(root_real);
+        free(file_real);
+        res_send(res, 403, "text/plain; charset=utf-8", "Forbidden", 9);
+        return;
+    }
+
+    res_file(res, file_real);
+    free(root_real);
+    free(file_real);
+#else
+    (void)root;
+    (void)url_path;
+    res_send(res, 500, "text/plain; charset=utf-8", "res_file_from requires Linux/POSIX", 32);
 #endif
 }
 
@@ -1024,8 +1085,8 @@ static void parse_pairs_inplace(char *buf, char sep, int plus_as_space, HttpPair
         while (name_end > name && (name_end[-1] == ' ' || name_end[-1] == '\t')) *--name_end = '\0';
         while (*value == ' ' || *value == '\t') value++;
 
-        url_decode_inplace_ex(name, plus_as_space);
-        url_decode_inplace_ex(value, plus_as_space);
+        (void)url_decode_inplace_ex(name, plus_as_space, 0);
+        (void)url_decode_inplace_ex(value, plus_as_space, 0);
         pairs[*count].name = name;
         pairs[*count].value = value;
         (*count)++;
@@ -1201,6 +1262,11 @@ void http_tls(HttpServer *s, const char *cert, const char *key) {
     SSL_CTX *ctx = SSL_CTX_new(method);
     if (!ctx) return;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!MD5:!DSS");
+#ifdef TLS1_3_VERSION
+    SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
+#endif
     if (SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
         SSL_CTX_free(ctx);
@@ -1219,14 +1285,6 @@ static int set_nonblocking(int fd) {
     if (flags < 0) return -1;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
-
-#ifdef HTTP1_TLS
-static int set_blocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return -1;
-    return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-}
-#endif
 
 static Conn *conn_alloc(HttpServer *s, int fd) {
     Conn *c = s->free_list;
@@ -1292,6 +1350,24 @@ static ssize_t conn_read(Conn *c, char *buf, size_t len) {
 #endif
     return recv(c->fd, buf, len, 0);
 }
+
+#ifdef HTTP1_TLS
+static int tls_handshake_step(HttpServer *s, Conn *c) {
+    int rc = SSL_accept((SSL *)c->tls);
+    if (rc == 1) {
+        c->tls_handshake_done = 1;
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+        ev.data.ptr = c;
+        if (epoll_ctl(s->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) < 0) return -1;
+        return 1;
+    }
+    int err = SSL_get_error((SSL *)c->tls, rc);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return 0;
+    return -1;
+}
+#endif
 
 static void send_error_and_close(Conn *c, int status, const char *msg) {
     c->keep_alive = 0;
@@ -1368,20 +1444,22 @@ static void accept_ready(HttpServer *s) {
                 conn_close(s, c);
                 continue;
             }
-            set_blocking(fd);
             SSL_set_fd(ssl, fd);
+            SSL_set_accept_state(ssl);
             c->tls = ssl;
-            int rc = SSL_accept(ssl);
-            set_nonblocking(fd);
-            if (rc != 1) {
-                conn_close(s, c);
-                continue;
-            }
+            c->tls_handshake_done = 0;
+        } else {
+            c->tls_handshake_done = 1;
         }
+#else
+        c->tls_handshake_done = 1;
 #endif
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+#ifdef HTTP1_TLS
+        if (s->tls_enabled) ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+#endif
         ev.data.ptr = c;
         if (epoll_ctl(s->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) conn_close(s, c);
     }
@@ -1443,6 +1521,13 @@ int http_serve(HttpServer *s) {
                     conn_close(s, c);
                     continue;
                 }
+#ifdef HTTP1_TLS
+                if (c->tls && !c->tls_handshake_done) {
+                    int hs = tls_handshake_step(s, c);
+                    if (hs < 0) conn_close(s, c);
+                    continue;
+                }
+#endif
                 handle_readable(s, c);
                 if (c->close_after_write) conn_close(s, c);
             }
