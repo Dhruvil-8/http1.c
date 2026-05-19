@@ -253,6 +253,8 @@ void http1_conn_init_bare(Conn *c) {
     c->parse_state = PARSE_REQUEST_LINE;
     c->chunk_in_size = 1;
     c->keep_alive = 1;
+    c->default_path[0] = '/';
+    c->default_path[1] = '\0';
     c->req._conn = c;
     c->res._conn = c;
     c->res.status = 200;
@@ -347,8 +349,7 @@ static int parse_request_line(Conn *c, char *line, size_t len) {
         if (slash) {
             target = slash;
         } else {
-            target[0] = '/';
-            target[1] = '\0';
+            target = c->default_path;
         }
     }
 
@@ -359,7 +360,7 @@ static int parse_request_line(Conn *c, char *line, size_t len) {
         c->req.query = qmark + 1;
     }
     c->req.path = target;
-    if (c->req.path[0] == '\0') c->req.path = (char *)"/";
+    if (c->req.path[0] == '\0') c->req.path = c->default_path;
     if (url_decode_inplace_ex(c->req.path, 0, 1) < 0) return -1;
     return 0;
 }

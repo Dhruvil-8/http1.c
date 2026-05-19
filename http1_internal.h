@@ -34,6 +34,7 @@ typedef struct Conn {
 
     Request req;
     Response res;
+    char default_path[2];
 
     char *body_buf;
     size_t body_capacity;

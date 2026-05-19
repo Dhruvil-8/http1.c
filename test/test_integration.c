@@ -20,6 +20,7 @@ int main(void) {
 
 static HttpServer *server;
 static char static_path[256];
+static char empty_path[256];
 static char static_root[256];
 static char outside_path[256];
 
@@ -35,6 +36,11 @@ static void echo(Request *req, Response *res) {
 static void file_handler(Request *req, Response *res) {
     (void)req;
     res_file(res, static_path);
+}
+
+static void empty_file_handler(Request *req, Response *res) {
+    (void)req;
+    res_file(res, empty_path);
 }
 
 static void root_file_handler(Request *req, Response *res) {
@@ -126,6 +132,11 @@ int main(void) {
     assert(fwrite("0123456789abcdef", 1, 16, fp) == 16);
     fclose(fp);
 
+    snprintf(empty_path, sizeof(empty_path), "/tmp/http1-empty-%ld.txt", (long)getpid());
+    fp = fopen(empty_path, "wb");
+    assert(fp);
+    fclose(fp);
+
     snprintf(static_root, sizeof(static_root), "/tmp/http1-root-%ld-XXXXXX", (long)getpid());
     assert(mkdtemp(static_root));
     char inside_path[512];
@@ -151,6 +162,7 @@ int main(void) {
     http_route(server, HTTP_POST, "/echo", echo);
     http_route(server, HTTP_GET, "/file", file_handler);
     http_route(server, HTTP_HEAD, "/file", file_handler);
+    http_route(server, HTTP_GET, "/empty-file", empty_file_handler);
     http_route(server, HTTP_GET, "/root/*", root_file_handler);
 
     pthread_t th;
@@ -190,6 +202,17 @@ int main(void) {
         "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     write_all(fd, pipeline);
+    n = read_response(fd, buf, sizeof(buf));
+    assert(n > 0);
+    assert(count_substr(buf, "HTTP/1.1 200 OK") == 2);
+    assert(count_substr(buf, "hello") == 2);
+    close(fd);
+
+    fd = connect_local(port);
+    const char *absolute_pipeline =
+        "GET http://localhost HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    write_all(fd, absolute_pipeline);
     n = read_response(fd, buf, sizeof(buf));
     assert(n > 0);
     assert(count_substr(buf, "HTTP/1.1 200 OK") == 2);
@@ -266,6 +289,17 @@ int main(void) {
     close(fd);
 
     fd = connect_local(port);
+    const char *empty_req = "GET /empty-file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    write_all(fd, empty_req);
+    n = read_response(fd, buf, sizeof(buf));
+    assert(n > 0);
+    assert(strstr(buf, "HTTP/1.1 200 OK"));
+    assert(strstr(buf, "Content-Length: 0"));
+    assert(strstr(buf, "\r\n\r\n"));
+    assert(strstr(buf, "\r\n\r\n")[4] == '\0');
+    close(fd);
+
+    fd = connect_local(port);
     const char *root_ok = "GET /root/inside.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     write_all(fd, root_ok);
     n = read_response(fd, buf, sizeof(buf));
@@ -317,6 +351,7 @@ int main(void) {
     pthread_join(th, NULL);
     http_free(server);
     unlink(static_path);
+    unlink(empty_path);
     unlink(link_path);
     unlink(inside_path);
     rmdir(static_root);
