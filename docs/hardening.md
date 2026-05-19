@@ -13,6 +13,7 @@ The server handles malformed input defensively, but applications still need to a
 - `SIGPIPE` ignored on Linux
 - per-connection idle timeout
 - fixed connection pool
+- queued nonblocking response writes via `EPOLLOUT`
 - `HEAD` responses omit bodies
 - range validation with `416 Range Not Satisfiable`
 

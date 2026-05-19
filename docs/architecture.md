@@ -11,6 +11,8 @@
 
 The Linux server uses `epoll` with nonblocking accepted sockets. Each readable connection is drained until `EAGAIN`, then parsed incrementally. Completed requests are dispatched immediately.
 
+Responses are copied into a per-connection output queue and flushed on `EPOLLOUT`. Plain HTTP file responses keep the file descriptor open and use `sendfile()` during output readiness; TLS file responses use a bounded read/write loop because `sendfile()` cannot write through TLS.
+
 HTTP/1.1 keep-alive is enabled by default. HTTP/1.0 closes by default. `Connection: close` wins. Idle connections are closed by the server timeout.
 
 ## Parser

@@ -51,6 +51,15 @@ typedef struct Conn {
     int cookie_count;
     int cookies_parsed;
 
+    char *out_buf;
+    size_t out_len;
+    size_t out_sent;
+    size_t out_capacity;
+    int file_fd;
+    int file_is_tls;
+    int64_t file_offset;
+    int64_t file_remaining;
+
     int chunk_in_size;
     size_t chunk_remaining;
 

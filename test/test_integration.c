@@ -281,6 +281,18 @@ int main(void) {
     close(fd);
 
     fd = connect_local(port);
+    const char *file_pipeline =
+        "GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    write_all(fd, file_pipeline);
+    n = read_response(fd, buf, sizeof(buf));
+    assert(n > 0);
+    assert(count_substr(buf, "HTTP/1.1 200 OK") == 2);
+    assert(strstr(buf, "\r\n\r\n0123456789abcdef"));
+    assert(strstr(buf, "hello"));
+    close(fd);
+
+    fd = connect_local(port);
     const char *bad_range = "GET /file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-100\r\nConnection: close\r\n\r\n";
     write_all(fd, bad_range);
     n = read_response(fd, buf, sizeof(buf));

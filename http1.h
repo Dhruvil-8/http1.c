@@ -47,10 +47,6 @@ extern "C" {
 #define HTTP1_KEEP_ALIVE_TIMEOUT_SEC 30
 #endif
 
-#ifndef HTTP1_WRITE_TIMEOUT_MS
-#define HTTP1_WRITE_TIMEOUT_MS 30000
-#endif
-
 typedef enum {
     HTTP_GET = 0,
     HTTP_POST = 1,

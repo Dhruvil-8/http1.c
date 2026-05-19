@@ -58,6 +58,15 @@ make tls
 ./examples/tls_example cert.pem key.pem
 ```
 
+OpenSSL 3.5+ builds can enable hybrid post-quantum TLS key exchange:
+
+```sh
+make examples/tls_pq_example
+./examples/tls_pq_example cert.pem key.pem
+```
+
+This uses OpenSSL's ML-KEM hybrid TLS groups when available. It improves key-exchange resistance against future quantum attacks, but it does not make certificates or every deployed client post-quantum by itself.
+
 ## API Surface
 
 Server lifecycle:
@@ -110,6 +119,7 @@ const char *req_form_field(Request *req, const char *name);
 - Content-Length and chunked request bodies
 - `Expect: 100-continue`
 - `epoll` event loop with connection pool
+- Nonblocking queued response writes with `EPOLLOUT`
 - Keep-alive, `Connection: close`, idle timeouts
 - Static, `:param`, and wildcard routes
 - Middleware, custom 404 and 405 handlers
@@ -117,6 +127,7 @@ const char *req_form_field(Request *req, const char *name);
 - Static file serving with MIME type detection, ETag, Last-Modified, and byte ranges
 - CRLF header injection rejection and CL/TE smuggling rejection
 - Optional OpenSSL TLS support
+- Optional OpenSSL 3.5+ hybrid post-quantum TLS key exchange (`HTTP1_TLS_PQ`)
 
 ## Project Layout
 
@@ -141,7 +152,6 @@ Define these before including `http1.h` or pass them through compiler flags:
 - `HTTP1_MAX_BODY_SIZE`
 - `HTTP1_MAX_CONNECTIONS`
 - `HTTP1_KEEP_ALIVE_TIMEOUT_SEC`
-- `HTTP1_WRITE_TIMEOUT_MS`
 
 ## Notes
 

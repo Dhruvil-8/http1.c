@@ -16,7 +16,6 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
@@ -237,10 +236,20 @@ void http1_conn_free_buffers(Conn *c) {
     free(c->body_buf);
     free(c->query_buf);
     free(c->cookie_buf);
+    free(c->out_buf);
+    if (c->file_fd >= 0) close(c->file_fd);
     c->body_buf = NULL;
     c->query_buf = NULL;
     c->cookie_buf = NULL;
+    c->out_buf = NULL;
     c->body_capacity = 0;
+    c->out_capacity = 0;
+    c->out_len = 0;
+    c->out_sent = 0;
+    c->file_fd = -1;
+    c->file_offset = 0;
+    c->file_remaining = 0;
+    c->file_is_tls = 0;
     c->query_count = 0;
     c->query_parsed = 0;
     c->cookie_count = 0;
@@ -250,6 +259,7 @@ void http1_conn_free_buffers(Conn *c) {
 void http1_conn_init_bare(Conn *c) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
+    c->file_fd = -1;
     c->parse_state = PARSE_REQUEST_LINE;
     c->chunk_in_size = 1;
     c->keep_alive = 1;
@@ -596,44 +606,83 @@ static ssize_t conn_write(Conn *c, const char *buf, size_t len) {
 #endif
 }
 
-static int wait_for_writable(Conn *c) {
-#ifdef __linux__
-    struct pollfd pfd;
-    pfd.fd = c->fd;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
-    while (1) {
-        int rc = poll(&pfd, 1, HTTP1_WRITE_TIMEOUT_MS);
-        if (rc > 0) {
-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
-            return (pfd.revents & POLLOUT) ? 0 : -1;
+static int conn_queue_bytes(Conn *c, const char *buf, size_t len) {
+    if (!c || len == 0) return 0;
+    if (len > (size_t)-1 - c->out_len) return -1;
+    size_t need = c->out_len + len;
+    if (need > c->out_capacity) {
+        size_t cap = c->out_capacity ? c->out_capacity * 2 : 4096;
+        while (cap < need) {
+            if (cap > (size_t)-1 / 2) return -1;
+            cap *= 2;
         }
-        if (rc == 0) return -1;
-        if (errno == EINTR) continue;
-        return -1;
+        char *p = (char *)realloc(c->out_buf, cap);
+        if (!p) return -1;
+        c->out_buf = p;
+        c->out_capacity = cap;
     }
-#else
-    (void)c;
-    return -1;
-#endif
+    memcpy(c->out_buf + c->out_len, buf, len);
+    c->out_len += len;
+    return 0;
 }
 
-static int write_all_conn(Conn *c, const char *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = conn_write(c, buf + sent, len - sent);
-        if (n > 0) {
-            sent += (size_t)n;
-            continue;
+static int conn_has_pending_output(Conn *c) {
+    return c && (c->out_sent < c->out_len || c->file_fd >= 0);
+}
+
+static int conn_flush_output(Conn *c) {
+    while (1) {
+        while (c->out_sent < c->out_len) {
+            ssize_t n = conn_write(c, c->out_buf + c->out_sent, c->out_len - c->out_sent);
+            if (n > 0) {
+                c->out_sent += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+            return -1;
         }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (wait_for_writable(c) < 0) return -1;
-            continue;
+        c->out_len = 0;
+        c->out_sent = 0;
+
+#ifdef __linux__
+        if (c->file_fd >= 0 && c->file_remaining > 0) {
+#ifdef HTTP1_TLS
+            if (c->file_is_tls) {
+                char buf[16384];
+                ssize_t nr = read(c->file_fd, buf, (size_t)MIN((int64_t)sizeof(buf), c->file_remaining));
+                if (nr > 0) {
+                    c->file_remaining -= nr;
+                    if (conn_queue_bytes(c, buf, (size_t)nr) < 0) return -1;
+                    continue;
+                }
+                if (nr < 0 && errno == EINTR) continue;
+                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+                return -1;
+            }
+#endif
+            off_t off = (off_t)c->file_offset;
+            ssize_t n = sendfile(c->fd, c->file_fd, &off, (size_t)MIN((int64_t)(1 << 20), c->file_remaining));
+            if (n > 0) {
+                c->file_offset = (int64_t)off;
+                c->file_remaining -= n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+            return -1;
         }
-        return -1;
+#endif
+
+        if (c->file_fd >= 0) {
+            close(c->file_fd);
+            c->file_fd = -1;
+            c->file_offset = 0;
+            c->file_remaining = 0;
+            c->file_is_tls = 0;
+        }
+        return 0;
     }
-    return 0;
 }
 
 static int response_has_header(Response *res, const char *name) {
@@ -668,8 +717,8 @@ static void send_response(Response *res, int status, const char *ct, const char 
     if (n > 0 && (size_t)n < sizeof(head)) n += snprintf(head + n, sizeof(head) - (size_t)n, "\r\n");
     if (n <= 0 || (size_t)n >= sizeof(head)) return;
 
-    write_all_conn(c, head, (size_t)n);
-    if (c->req.method != HTTP_HEAD && body && len > 0) write_all_conn(c, body, len);
+    conn_queue_bytes(c, head, (size_t)n);
+    if (c->req.method != HTTP_HEAD && body && len > 0) conn_queue_bytes(c, body, len);
     res->_headers_sent = 1;
 }
 
@@ -825,37 +874,20 @@ void res_file(Response *res, const char *filepath) {
         res_set_header(res, "Content-Range", cr);
     }
     send_response(res, partial ? 206 : 200, NULL, NULL, (size_t)length);
-    if (c->req.method != HTTP_HEAD) {
-        off_t off = start;
+    if (c->req.method != HTTP_HEAD && length > 0) {
+        c->file_fd = fd;
+        c->file_offset = (int64_t)start;
+        c->file_remaining = (int64_t)length;
 #ifdef HTTP1_TLS
-        if (c->tls) {
-            char buf[16384];
-            if (lseek(fd, start, SEEK_SET) >= 0) {
-                while (length > 0) {
-                    ssize_t nr = read(fd, buf, (size_t)MIN((off_t)sizeof(buf), length));
-                    if (nr > 0) {
-                        if (write_all_conn(c, buf, (size_t)nr) < 0) break;
-                        length -= nr;
-                    } else if (nr < 0 && errno == EINTR) {
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        } else
-#endif
-        while (length > 0) {
-            ssize_t n = sendfile(c->fd, fd, &off, (size_t)MIN((off_t)(1 << 20), length));
-            if (n > 0) length -= n;
-            else if (n < 0 && errno == EINTR) continue;
-            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (wait_for_writable(c) < 0) break;
-            }
-            else break;
+        c->file_is_tls = c->tls != NULL;
+        if (c->file_is_tls && lseek(fd, start, SEEK_SET) < 0) {
+            close(fd);
+            c->file_fd = -1;
         }
+#endif
+    } else {
+        close(fd);
     }
-    close(fd);
 #else
     (void)filepath;
     res_send(res, 500, "text/plain; charset=utf-8", "res_file requires Linux/POSIX", 27);
@@ -930,7 +962,7 @@ void res_chunk_start(Response *res) {
         n += snprintf(head + n, sizeof(head) - (size_t)n, "%s: %s\r\n", res->headers[i].name, res->headers[i].value);
     }
     if (n > 0 && (size_t)n < sizeof(head)) n += snprintf(head + n, sizeof(head) - (size_t)n, "\r\n");
-    if (n > 0 && (size_t)n < sizeof(head)) write_all_conn(c, head, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(head)) conn_queue_bytes(c, head, (size_t)n);
     res->_headers_sent = 1;
 }
 
@@ -939,14 +971,14 @@ void res_chunk_write(Response *res, const char *data, size_t len) {
     if (!c || !c->response_started) return;
     char hdr[32];
     int n = snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
-    write_all_conn(c, hdr, (size_t)n);
-    if (len > 0) write_all_conn(c, data, len);
-    write_all_conn(c, "\r\n", 2);
+    conn_queue_bytes(c, hdr, (size_t)n);
+    if (len > 0) conn_queue_bytes(c, data, len);
+    conn_queue_bytes(c, "\r\n", 2);
 }
 
 void res_chunk_end(Response *res) {
     Conn *c = (Conn *)res->_conn;
-    if (c) write_all_conn(c, "0\r\n\r\n", 5);
+    if (c) conn_queue_bytes(c, "0\r\n\r\n", 5);
 }
 
 void res_sse_start(Response *res) {
@@ -1268,6 +1300,17 @@ void http_tls(HttpServer *s, const char *cert, const char *key) {
 #ifdef TLS1_3_VERSION
     SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
 #endif
+#if defined(HTTP1_TLS_PQ)
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (SSL_CTX_set1_groups_list(ctx,
+            "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:secp256r1:secp384r1") != 1) {
+        SSL_CTX_free(ctx);
+        return;
+    }
+#else
+#error "HTTP1_TLS_PQ requires OpenSSL 3.5.0 or newer"
+#endif
+#endif
     if (SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
         SSL_CTX_free(ctx);
@@ -1370,6 +1413,18 @@ static int tls_handshake_step(HttpServer *s, Conn *c) {
 }
 #endif
 
+static int conn_update_events(HttpServer *s, Conn *c) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+    if (conn_has_pending_output(c)) ev.events |= EPOLLOUT;
+#ifdef HTTP1_TLS
+    if (c->tls && !c->tls_handshake_done) ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+#endif
+    ev.data.ptr = c;
+    return epoll_ctl(s->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev);
+}
+
 static void send_error_and_close(Conn *c, int status, const char *msg) {
     c->keep_alive = 0;
     res_send(&c->res, status, "text/plain; charset=utf-8", msg, strlen(msg));
@@ -1383,6 +1438,24 @@ static void prepare_next_message(Conn *c) {
     c->buf_end = left;
 }
 
+static void process_completed_requests(HttpServer *s, Conn *c, ParseState st) {
+    while (st == PARSE_COMPLETE) {
+        dispatch_request(s, c);
+        if (!c->response_started) res_send(&c->res, 204, NULL, "", 0);
+        if (!c->keep_alive) {
+            c->close_after_write = 1;
+            return;
+        }
+        prepare_next_message(c);
+        if (c->file_fd >= 0 || c->buf_end == 0) return;
+        st = http1_feed(c, NULL, 0);
+    }
+    if (st == PARSE_ERROR) {
+        send_error_and_close(c, 400, "Bad Request");
+        c->close_after_write = 1;
+    }
+}
+
 static void handle_readable(HttpServer *s, Conn *c) {
     char tmp[16384];
     while (1) {
@@ -1390,22 +1463,8 @@ static void handle_readable(HttpServer *s, Conn *c) {
         if (n > 0) {
             c->last_active_ms = now_ms();
             ParseState st = http1_feed(c, tmp, (size_t)n);
-            while (st == PARSE_COMPLETE) {
-                dispatch_request(s, c);
-                if (!c->response_started) res_send(&c->res, 204, NULL, "", 0);
-                if (!c->keep_alive) {
-                    c->close_after_write = 1;
-                    return;
-                }
-                prepare_next_message(c);
-                if (c->buf_end == 0) break;
-                st = http1_feed(c, NULL, 0);
-            }
-            if (st == PARSE_ERROR) {
-                send_error_and_close(c, 400, "Bad Request");
-                c->close_after_write = 1;
-                return;
-            }
+            process_completed_requests(s, c, st);
+            if (c->close_after_write || c->file_fd >= 0) return;
             continue;
         }
         if (n == 0) {
@@ -1473,7 +1532,10 @@ static void close_idle(HttpServer *s) {
         Conn *c = &s->conn_pool[i];
         if (c->fd >= 0 && now - c->last_active_ms > timeout) {
             send_error_and_close(c, 408, "Request Timeout");
-            conn_close(s, c);
+            c->close_after_write = 1;
+            conn_flush_output(c);
+            if (!conn_has_pending_output(c)) conn_close(s, c);
+            else conn_update_events(s, c);
         }
     }
 }
@@ -1529,8 +1591,29 @@ int http_serve(HttpServer *s) {
                     continue;
                 }
 #endif
-                handle_readable(s, c);
-                if (c->close_after_write) conn_close(s, c);
+                if (events[i].events & EPOLLOUT) {
+                    if (conn_flush_output(c) < 0) {
+                        conn_close(s, c);
+                        continue;
+                    }
+                }
+                if (events[i].events & EPOLLIN) handle_readable(s, c);
+                if (conn_has_pending_output(c)) {
+                    if (conn_flush_output(c) < 0) {
+                        conn_close(s, c);
+                        continue;
+                    }
+                }
+                if (!conn_has_pending_output(c) && !c->close_after_write && c->buf_end > c->buf_start) {
+                    ParseState st = http1_feed(c, NULL, 0);
+                    process_completed_requests(s, c, st);
+                    if (conn_has_pending_output(c) && conn_flush_output(c) < 0) {
+                        conn_close(s, c);
+                        continue;
+                    }
+                }
+                if (c->close_after_write && !conn_has_pending_output(c)) conn_close(s, c);
+                else if (c->fd >= 0) conn_update_events(s, c);
             }
         }
         close_idle(s);
